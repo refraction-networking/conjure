@@ -23,6 +23,8 @@ station code implementing the previous iteration of refraction networking develo
 This is an abridged install and configuration process, for expanded install instructions,
 configuration options, or multi-station deployments see [the wiki](https://github.com/refraction-networking/conjure/wiki).
 
+To run the station next to a program that embeds the detector, using Debian packages instead of PF_RING, see [docs/external-detector.md](docs/external-detector.md).
+
 ### Requirements
 
 Building the station requires both go and rust:
