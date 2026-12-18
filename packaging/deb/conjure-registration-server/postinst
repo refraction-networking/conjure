@@ -1,0 +1,39 @@
+#!/bin/sh
+# postinst for conjure-registration-server
+#
+# conjure-reg.service is enabled on first installation (and kept as the
+# administrator left it on upgrade) but never started here; its
+# ConditionPathExists= keeps it from starting at boot until /etc/conjure is
+# configured. On upgrade a running service is restarted.
+set -e
+
+UNITS="conjure-reg.service"
+
+case "$1" in
+configure | abort-upgrade | abort-deconfigure | abort-remove)
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        for unit in $UNITS; do
+            deb-systemd-helper unmask "$unit" >/dev/null || true
+            if deb-systemd-helper --quiet was-enabled "$unit"; then
+                deb-systemd-helper enable "$unit" >/dev/null || true
+            else
+                deb-systemd-helper update-state "$unit" >/dev/null || true
+            fi
+        done
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ "$1" = configure ] && [ -n "$2" ]; then
+            if [ -x /usr/bin/deb-systemd-invoke ]; then
+                deb-systemd-invoke try-restart conjure-reg.service >/dev/null || true
+            else
+                systemctl try-restart conjure-reg.service || true
+            fi
+        fi
+    fi
+    ;;
+*) ;;
+esac
+
+exit 0

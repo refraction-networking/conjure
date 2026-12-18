@@ -1,0 +1,12 @@
+Package: conjure-registration-server
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Section: net
+Priority: optional
+Homepage: https://github.com/refraction-networking/conjure
+Description: Conjure refraction networking registration server
+ Accepts client registrations over the HTTP API, DNS and AMP cache
+ registrars and publishes them to Conjure stations over ZMQ.

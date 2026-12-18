@@ -1,0 +1,486 @@
+#!/bin/bash
+#
+# conjure-network-setup: host network configuration for a Conjure station.
+#
+# This is the tun / policy-routing / iptables part of on-reboot.sh, made
+# idempotent and reversible. It does not touch PF_RING, NIC drivers,
+# hugepages or zbalance. It is run by conjure-network.service.
+#
+# Devices: tun${OFFSET} .. tun${OFFSET + CJ_CORECOUNT}. The first
+# CJ_CORECOUNT devices are used by the detector workers (one per worker);
+# the last one, tun${OFFSET + CJ_CORECOUNT}, is used by conjure-application
+# to inject DTLS (UDP) connections (pkg/dtls/dnat/dnat.go).
+#
+# The devices are created persistent ("ip tuntap add"). The detector host and
+# the application attach to them by name with TUNSETIFF. Start this before
+# the detector host; see docs/external-detector.md.
+
+set -euo pipefail
+
+PROG=conjure-network-setup
+CONF_FILE=${CJ_CONF:-/etc/conjure/conjure.conf}
+STATE_DIR=${CJ_RUN_DIR:-/run/conjure}
+STATE_FILE=$STATE_DIR/network.state
+
+# Port the application listens on for transport connections
+# (cmd/application/conns.go, pkg/transports/connecting/dtls/dtls.go).
+DNAT_PORT=41245
+NAT_CHAIN=CJ_PREROUTING
+FILTER_CHAIN=CJ_INPUT
+
+usage() {
+    cat <<EOF
+Usage: $PROG [--config FILE] COMMAND
+
+Commands:
+  start    Create the tun devices, routing rules and iptables rules.
+           Safe to run again: existing devices are kept and the rules
+           are rebuilt.
+  reload   Same as start.
+  stop     Remove the rules and routes added by start, restore the
+           rp_filter values saved by start, and delete the tun devices
+           that no process has open.
+  status   Show the devices, rules and chains managed by this script.
+  help     Show this text.
+
+Options:
+  --config FILE   Configuration file (default: \$CJ_CONF or
+                  /etc/conjure/conjure.conf).
+
+Configuration keys used (KEY=VALUE in the configuration file):
+  CJ_CORECOUNT    Number of detector workers in the detector host (required).
+  OFFSET          Number of the first tun device (default 0).
+  IP4_ADDR        Local IPv4 address that tun traffic is DNATed to (required).
+  IP6_ADDR        Local IPv6 address that tun traffic is DNATed to. Brackets
+                  are optional. Empty disables the IPv6 rules.
+  CJ_ROUTE_TABLE  Policy routing table number (default 200).
+EOF
+}
+
+log() { printf '%s: %s\n' "$PROG" "$*"; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+die() {
+    printf '%s: error: %s\n' "$PROG" "$*" >&2
+    exit 1
+}
+
+is_uint() { [[ $1 =~ ^[0-9]+$ ]]; }
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+# load_config reads and validates the configuration file and sets the
+# CFG_* variables used by the rest of the script.
+load_config() {
+    [ -r "$CONF_FILE" ] || die "cannot read configuration file $CONF_FILE (copy /usr/share/doc/conjure-common/examples/conjure.conf and edit it)"
+
+    set -a
+    # shellcheck source=/dev/null
+    . "$CONF_FILE"
+    set +a
+
+    CJ_CORECOUNT=${CJ_CORECOUNT:-}
+    OFFSET=${OFFSET:-0}
+    IP4_ADDR=${IP4_ADDR:-${CJ_IP4_ADDR:-}}
+    IP6_ADDR=${IP6_ADDR:-${CJ_IP6_ADDR:-}}
+    CJ_ROUTE_TABLE=${CJ_ROUTE_TABLE:-200}
+
+    is_uint "$CJ_CORECOUNT" && [ "$CJ_CORECOUNT" -ge 1 ] ||
+        die "CJ_CORECOUNT must be a positive integer (got '$CJ_CORECOUNT')"
+    is_uint "$OFFSET" || die "OFFSET must be a non-negative integer (got '$OFFSET')"
+    is_uint "$CJ_ROUTE_TABLE" && [ "$CJ_ROUTE_TABLE" -ge 1 ] && [ "$CJ_ROUTE_TABLE" -le 252 ] ||
+        die "CJ_ROUTE_TABLE must be an integer between 1 and 252 (got '$CJ_ROUTE_TABLE')"
+
+    [ -n "$IP4_ADDR" ] || die "IP4_ADDR is not set in $CONF_FILE"
+    [[ $IP4_ADDR =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] ||
+        die "IP4_ADDR must be an IPv4 address (got '$IP4_ADDR')"
+
+    # Accept "[::1]" (the legacy conjure.conf form) as well as "::1".
+    IP6_ADDR=${IP6_ADDR#\[}
+    IP6_ADDR=${IP6_ADDR%\]}
+    if [ -n "$IP6_ADDR" ] && ! [[ $IP6_ADDR =~ ^[0-9A-Fa-f:.]+$ && $IP6_ADDR == *:* ]]; then
+        die "IP6_ADDR must be an IPv6 address or empty (got '$IP6_ADDR')"
+    fi
+
+    CFG_TUNS=()
+    local i
+    for ((i = OFFSET; i <= OFFSET + CJ_CORECOUNT; i++)); do
+        CFG_TUNS+=("tun$i")
+    done
+    CFG_ROUTE_DEV=tun$OFFSET
+    CFG_TABLE=$CJ_ROUTE_TABLE
+    CFG_IP4=$IP4_ADDR
+    CFG_IP6=$IP6_ADDR
+}
+
+# load_state reads the state file written by the last successful start.
+# Returns 1 if there is none.
+load_state() {
+    [ -r "$STATE_FILE" ] || return 1
+    STATE_TUNS=""
+    STATE_ROUTE_DEV=""
+    STATE_TABLE=""
+    STATE_IP6=""
+    STATE_RP_ALL=""
+    STATE_RP_DEFAULT=""
+    # The state file is written by this script into a root-owned directory.
+    # shellcheck source=/dev/null
+    . "$STATE_FILE"
+    return 0
+}
+
+write_state() {
+    local rp_all=$1 rp_default=$2 tmp
+    mkdir -p "$STATE_DIR"
+    tmp=$(mktemp "$STATE_DIR/.network.state.XXXXXX")
+    {
+        echo "# Written by $PROG start. Do not edit."
+        printf 'STATE_TUNS=%q\n' "${CFG_TUNS[*]}"
+        printf 'STATE_ROUTE_DEV=%q\n' "$CFG_ROUTE_DEV"
+        printf 'STATE_TABLE=%q\n' "$CFG_TABLE"
+        printf 'STATE_IP6=%q\n' "$([ -n "$CFG_IP6" ] && echo yes || echo no)"
+        printf 'STATE_RP_ALL=%q\n' "$rp_all"
+        printf 'STATE_RP_DEFAULT=%q\n' "$rp_default"
+    } >"$tmp"
+    mv -f "$tmp" "$STATE_FILE"
+}
+
+sysctl_get() { sysctl -n "$1" 2>/dev/null || true; }
+
+sysctl_set() {
+    sysctl -q -w "$1=$2" >/dev/null || die "sysctl -w $1=$2 failed"
+}
+
+# --- iptables helpers ------------------------------------------------------
+
+# ensure_chain IPT TABLE CHAIN PARENT: create CHAIN if missing, flush it, and
+# make sure PARENT jumps to it (inserted at position 1 if missing).
+ensure_chain() {
+    local ipt=$1 table=$2 chain=$3 parent=$4
+    if ! "$ipt" -w -t "$table" -n -L "$chain" >/dev/null 2>&1; then
+        "$ipt" -w -t "$table" -N "$chain" || die "$ipt: cannot create chain $chain in table $table"
+    fi
+    "$ipt" -w -t "$table" -F "$chain" || die "$ipt: cannot flush chain $chain in table $table"
+    if ! "$ipt" -w -t "$table" -C "$parent" -j "$chain" >/dev/null 2>&1; then
+        "$ipt" -w -t "$table" -I "$parent" 1 -j "$chain" ||
+            die "$ipt: cannot add jump from $parent to $chain in table $table"
+    fi
+}
+
+# remove_chain IPT TABLE CHAIN PARENT: remove every jump from PARENT to CHAIN,
+# then flush and delete CHAIN. Missing chains are not an error.
+remove_chain() {
+    local ipt=$1 table=$2 chain=$3 parent=$4
+    command -v "$ipt" >/dev/null 2>&1 || return 0
+    while "$ipt" -w -t "$table" -D "$parent" -j "$chain" >/dev/null 2>&1; do :; done
+    if "$ipt" -w -t "$table" -n -L "$chain" >/dev/null 2>&1; then
+        "$ipt" -w -t "$table" -F "$chain" || warn "$ipt: cannot flush $chain in table $table"
+        "$ipt" -w -t "$table" -X "$chain" || warn "$ipt: cannot delete $chain in table $table"
+    fi
+}
+
+# --- per-device helpers ----------------------------------------------------
+
+# check_tun_name NAME: fail if a device NAME exists and is not a tun device.
+check_tun_name() {
+    local name=$1 flags
+    [ -e "/sys/class/net/$name" ] || return 0
+    [ -r "/sys/class/net/$name/tun_flags" ] ||
+        die "$name exists but is not a tun/tap device"
+    flags=$(cat "/sys/class/net/$name/tun_flags")
+    # IFF_TUN is 0x0001, IFF_TAP is 0x0002.
+    if (((flags & 0x0001) == 0)); then
+        die "$name exists but is a tap device, not a tun device"
+    fi
+}
+
+# ensure_tun NAME: create a persistent tun device NAME unless one exists.
+# An existing tun device is kept as it is (a running detector host may have
+# it open). An existing device that is not a tun device is an error.
+ensure_tun() {
+    local name=$1
+    if [ -e "/sys/class/net/$name" ]; then
+        check_tun_name "$name"
+        log "using existing device $name"
+    else
+        ip tuntap add dev "$name" mode tun || die "cannot create tun device $name"
+        log "created device $name"
+    fi
+}
+
+# delete_rules_for NAME TABLE: remove every "iif NAME lookup TABLE" rule.
+delete_rules_for() {
+    local name=$1 table=$2
+    while ip rule del iif "$name" lookup "$table" >/dev/null 2>&1; do :; done
+}
+
+delete_tun() {
+    local name=$1
+    [ -e "/sys/class/net/$name" ] || return 0
+    if [ ! -r "/sys/class/net/$name/tun_flags" ]; then
+        warn "$name is not a tun device; leaving it in place"
+        return 0
+    fi
+    if ip tuntap del dev "$name" mode tun >/dev/null 2>&1; then
+        log "deleted device $name"
+    else
+        warn "could not delete $name (a process may still have it open); leaving it in place"
+    fi
+}
+
+# --- commands --------------------------------------------------------------
+
+cmd_start() {
+    load_config
+    need_cmd ip
+    need_cmd iptables
+    need_cmd sysctl
+    if [ -n "$CFG_IP6" ]; then
+        need_cmd ip6tables
+    fi
+    [ -e /dev/net/tun ] || die "/dev/net/tun does not exist (is the tun module loaded?)"
+
+    # Refuse before changing anything if a configured name is taken by a
+    # device that is not a tun device.
+    local name
+    for name in "${CFG_TUNS[@]}"; do
+        check_tun_name "$name"
+    done
+
+    # Save the original rp_filter values the first time only, so that a
+    # repeated start does not record the values this script has set.
+    local rp_all rp_default
+    if load_state; then
+        rp_all=$STATE_RP_ALL
+        rp_default=$STATE_RP_DEFAULT
+
+        # Clean up devices and rules from a previous configuration that are
+        # no longer wanted (for example after CJ_CORECOUNT was lowered).
+        local old wanted keep
+        for old in $STATE_TUNS; do
+            keep=no
+            for wanted in "${CFG_TUNS[@]}"; do
+                if [ "$old" = "$wanted" ]; then
+                    keep=yes
+                fi
+            done
+            if [ "$keep" = no ]; then
+                log "removing $old, which is no longer configured"
+                delete_rules_for "$old" "$STATE_TABLE"
+                delete_tun "$old"
+            fi
+        done
+        if [ -n "$STATE_ROUTE_DEV" ] && { [ "$STATE_ROUTE_DEV" != "$CFG_ROUTE_DEV" ] || [ "$STATE_TABLE" != "$CFG_TABLE" ]; }; then
+            ip route del local 0.0.0.0/0 dev "$STATE_ROUTE_DEV" table "$STATE_TABLE" >/dev/null 2>&1 || true
+        fi
+        if [ "$STATE_TABLE" != "$CFG_TABLE" ]; then
+            for old in $STATE_TUNS; do
+                delete_rules_for "$old" "$STATE_TABLE"
+            done
+        fi
+        if [ "$STATE_IP6" = yes ] && [ -z "$CFG_IP6" ]; then
+            remove_chain ip6tables nat "$NAT_CHAIN" PREROUTING
+            remove_chain ip6tables filter "$FILTER_CHAIN" INPUT
+        fi
+    else
+        rp_all=$(sysctl_get net.ipv4.conf.all.rp_filter)
+        rp_default=$(sysctl_get net.ipv4.conf.default.rp_filter)
+    fi
+
+    # Write the state before changing anything, so that stop can undo a
+    # partially completed start.
+    write_state "$rp_all" "$rp_default"
+
+    # Reverse path filtering would drop the packets the detector injects
+    # into the tun devices (their source addresses are not routed there).
+    # Setting "default" first means devices created later inherit 0.
+    sysctl_set net.ipv4.conf.default.rp_filter 0
+    sysctl_set net.ipv4.conf.all.rp_filter 0
+
+    ensure_chain iptables nat "$NAT_CHAIN" PREROUTING
+    ensure_chain iptables filter "$FILTER_CHAIN" INPUT
+    if [ -n "$CFG_IP6" ]; then
+        ensure_chain ip6tables nat "$NAT_CHAIN" PREROUTING
+        ensure_chain ip6tables filter "$FILTER_CHAIN" INPUT
+    fi
+
+    for name in "${CFG_TUNS[@]}"; do
+        # These two need the device to exist: the per-device sysctl only
+        # exists while the device does.
+        ensure_tun "$name"
+        sysctl_set "net.ipv4.conf.$name.rp_filter" 0
+
+        # These match the device by name and do not need it to exist.
+        delete_rules_for "$name" "$CFG_TABLE"
+        ip rule add iif "$name" lookup "$CFG_TABLE" ||
+            die "cannot add rule: iif $name lookup $CFG_TABLE"
+
+        iptables -w -t nat -A "$NAT_CHAIN" -p tcp -i "$name" -j DNAT --to-destination "$CFG_IP4:$DNAT_PORT" ||
+            die "iptables: cannot add TCP DNAT rule for $name"
+        iptables -w -t nat -A "$NAT_CHAIN" -p udp -i "$name" -j DNAT --to-destination "$CFG_IP4:$DNAT_PORT" ||
+            die "iptables: cannot add UDP DNAT rule for $name"
+        iptables -w -A "$FILTER_CHAIN" -i "$name" -j ACCEPT ||
+            die "iptables: cannot add INPUT rule for $name"
+        if [ -n "$CFG_IP6" ]; then
+            ip6tables -w -t nat -A "$NAT_CHAIN" -p tcp -i "$name" -j DNAT --to-destination "[$CFG_IP6]:$DNAT_PORT" ||
+                die "ip6tables: cannot add TCP DNAT rule for $name"
+            ip6tables -w -t nat -A "$NAT_CHAIN" -p udp -i "$name" -j DNAT --to-destination "[$CFG_IP6]:$DNAT_PORT" ||
+                die "ip6tables: cannot add UDP DNAT rule for $name"
+            ip6tables -w -A "$FILTER_CHAIN" -i "$name" -j ACCEPT ||
+                die "ip6tables: cannot add INPUT rule for $name"
+        fi
+    done
+
+    # on-reboot.sh adds "local 0.0.0.0/0 dev tunN" for every device, but
+    # only the first add succeeds (the others fail with "File exists"), so
+    # the table ends up with one route through the first device. Do the
+    # same, idempotently. The device must exist.
+    ip route replace local 0.0.0.0/0 dev "$CFG_ROUTE_DEV" table "$CFG_TABLE" ||
+        die "cannot add route: local 0.0.0.0/0 dev $CFG_ROUTE_DEV table $CFG_TABLE"
+
+    # Keep conntrack entries for connections in LAST_ACK long enough for the
+    # station's FIN retransmissions (see on-reboot.sh). The sysctl exists
+    # once nf_conntrack is loaded, which the NAT rules above cause.
+    local last_ack
+    last_ack=$(sysctl_get net.netfilter.nf_conntrack_tcp_timeout_last_ack)
+    if [ -z "$last_ack" ]; then
+        warn "net.netfilter.nf_conntrack_tcp_timeout_last_ack is not available; not raising it"
+    elif is_uint "$last_ack" && [ "$last_ack" -lt 90 ]; then
+        sysctl_set net.netfilter.nf_conntrack_tcp_timeout_last_ack 90
+    fi
+
+    log "configured ${CFG_TUNS[*]} (route table $CFG_TABLE, DNAT to $CFG_IP4${CFG_IP6:+ and [$CFG_IP6]} port $DNAT_PORT)"
+}
+
+cmd_stop() {
+    local tuns table route_dev
+    if load_state; then
+        tuns=$STATE_TUNS
+        table=$STATE_TABLE
+        route_dev=$STATE_ROUTE_DEV
+    elif [ -r "$CONF_FILE" ]; then
+        # No state (for example after a reboot without a clean stop): fall
+        # back to the configuration.
+        load_config
+        tuns="${CFG_TUNS[*]}"
+        table=$CFG_TABLE
+        route_dev=$CFG_ROUTE_DEV
+        STATE_RP_ALL=""
+        STATE_RP_DEFAULT=""
+    else
+        log "no state file and no configuration; nothing to do"
+        return 0
+    fi
+
+    if [ -n "$route_dev" ]; then
+        ip route del local 0.0.0.0/0 dev "$route_dev" table "$table" >/dev/null 2>&1 || true
+    fi
+
+    local name
+    for name in $tuns; do
+        delete_rules_for "$name" "$table"
+    done
+
+    remove_chain iptables nat "$NAT_CHAIN" PREROUTING
+    remove_chain iptables filter "$FILTER_CHAIN" INPUT
+    remove_chain ip6tables nat "$NAT_CHAIN" PREROUTING
+    remove_chain ip6tables filter "$FILTER_CHAIN" INPUT
+
+    for name in $tuns; do
+        delete_tun "$name"
+    done
+
+    if [ -n "$STATE_RP_DEFAULT" ]; then
+        sysctl -q -w "net.ipv4.conf.default.rp_filter=$STATE_RP_DEFAULT" >/dev/null ||
+            warn "cannot restore net.ipv4.conf.default.rp_filter"
+    fi
+    if [ -n "$STATE_RP_ALL" ]; then
+        sysctl -q -w "net.ipv4.conf.all.rp_filter=$STATE_RP_ALL" >/dev/null ||
+            warn "cannot restore net.ipv4.conf.all.rp_filter"
+    fi
+
+    rm -f "$STATE_FILE"
+    log "removed configuration for ${tuns:-no devices}"
+}
+
+cmd_status() {
+    local tuns table
+    if load_state; then
+        tuns=$STATE_TUNS
+        table=$STATE_TABLE
+        echo "state: $STATE_FILE"
+    else
+        echo "state: none (start has not run since boot)"
+        load_config
+        tuns="${CFG_TUNS[*]}"
+        table=$CFG_TABLE
+    fi
+    local name
+    echo "devices:"
+    for name in $tuns; do
+        if [ -e "/sys/class/net/$name" ]; then
+            printf '  %s present, rx_packets=%s tx_packets=%s\n' "$name" \
+                "$(cat "/sys/class/net/$name/statistics/rx_packets")" \
+                "$(cat "/sys/class/net/$name/statistics/tx_packets")"
+        else
+            printf '  %s missing\n' "$name"
+        fi
+    done
+    echo "rules:"
+    ip rule show | grep -E "iif tun[0-9]+ " | sed 's/^/  /' || true
+    echo "routes (table $table):"
+    ip route show table "$table" 2>/dev/null | sed 's/^/  /' || true
+    echo "iptables nat $NAT_CHAIN:"
+    iptables -w -t nat -S "$NAT_CHAIN" 2>/dev/null | sed 's/^/  /' || echo "  (missing)"
+    echo "iptables filter $FILTER_CHAIN:"
+    iptables -w -S "$FILTER_CHAIN" 2>/dev/null | sed 's/^/  /' || echo "  (missing)"
+    if command -v ip6tables >/dev/null 2>&1; then
+        echo "ip6tables nat $NAT_CHAIN:"
+        ip6tables -w -t nat -S "$NAT_CHAIN" 2>/dev/null | sed 's/^/  /' || echo "  (missing)"
+    fi
+}
+
+main() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --config)
+            [ $# -ge 2 ] || die "--config needs an argument"
+            CONF_FILE=$2
+            shift 2
+            ;;
+        --config=*)
+            CONF_FILE=${1#--config=}
+            shift
+            ;;
+        -h | --help | help)
+            usage
+            exit 0
+            ;;
+        -*)
+            usage >&2
+            die "unknown option: $1"
+            ;;
+        *)
+            break
+            ;;
+        esac
+    done
+
+    [ $# -eq 1 ] || {
+        usage >&2
+        exit 2
+    }
+
+    case "$1" in
+    start | reload) cmd_start ;;
+    stop) cmd_stop ;;
+    status) cmd_status ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+}
+
+main "$@"

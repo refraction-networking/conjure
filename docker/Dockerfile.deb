@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1
+#
+# Builds the Conjure Debian packages (conjure-common, conjure-application,
+# conjure-registration-server) for Debian bookworm, natively for the
+# architecture of the Docker daemon.
+#
+# From a checkout:
+#   docker build -f docker/Dockerfile.deb --target debs \
+#       --build-arg PACKAGE_VERSION=0.1.0+dev --output type=local,dest=dist .
+#
+# From another repository, with a git URL as the build context:
+#   docker build -f docker/Dockerfile.deb --target debs \
+#       --output type=local,dest=dist \
+#       'https://github.com/refraction-networking/conjure.git#<ref>'
+#
+# The final stage contains only the .deb files, at /. See
+# packaging/deb/README.md; packaging/deb/build.sh computes a version from git.
+
+# Go toolchain of go.mod/go.work ("toolchain go1.23.1").
+ARG GO_VERSION=1.23.1
+ARG DEBIAN_SUITE=bookworm
+
+FROM golang:${GO_VERSION}-${DEBIAN_SUITE} AS build
+
+# libzmq3-dev: cgo build of github.com/pebbe/zmq4.
+# libgmp-dev:  gmp.h, included by libtapdance/genkey.c (no gmp symbols used).
+# dpkg-dev:    dpkg-shlibdeps, used by build-debs.sh.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libzmq3-dev libgmp-dev pkg-config dpkg-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CGO_ENABLED=1 \
+    GOTOOLCHAIN=local \
+    GOFLAGS=-buildvcs=false
+
+WORKDIR /src
+COPY . .
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    set -eux; \
+    mkdir -p /out/bin; \
+    go build -trimpath -ldflags='-s -w' -o /out/bin/conjure-application ./cmd/application; \
+    go build -trimpath -ldflags='-s -w' -o /out/bin/conjure-registration-server ./cmd/registration-server
+
+# Station key generator. Built from genkey.c and the curve25519
+# implementation only, so it needs nothing beyond libc at run time.
+RUN set -eux; \
+    gcc -O2 -Wall -o /out/bin/genkey \
+        libtapdance/genkey.c libtapdance/curve25519-donna-c64.c
+
+FROM build AS package
+ARG PACKAGE_VERSION=0.1.0+dev
+ARG DEB_MAINTAINER="Conjure packagers <root@localhost>"
+RUN bash /src/packaging/deb/build-debs.sh \
+        --src /src \
+        --bindir /out/bin \
+        --outdir /out/debs \
+        --version "${PACKAGE_VERSION}" \
+        --maintainer "${DEB_MAINTAINER}" \
+    && ls -l /out/debs
+
+FROM scratch AS debs
+COPY --from=package /out/debs/ /

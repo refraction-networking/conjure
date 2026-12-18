@@ -1,0 +1,22 @@
+# Build context for docker/Dockerfile.deb. BuildKit uses this file instead of
+# the top-level .dockerignore when building with -f docker/Dockerfile.deb.
+# Only the Go modules, libtapdance and packaging/ are needed.
+*
+!go.mod
+!go.sum
+!go.work
+!go.work.sum
+!cmd
+!pkg
+!internal
+!proto
+!util
+!libtapdance
+!packaging
+**/*.o
+**/*.a
+libtapdance/genkey
+cmd/application/application
+cmd/registration-server/registration-server
+cmd/registration-server/regserver
+util/station-debug/zmqsub

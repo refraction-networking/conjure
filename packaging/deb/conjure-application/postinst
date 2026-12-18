@@ -1,0 +1,47 @@
+#!/bin/sh
+# postinst for conjure-application
+#
+# Units are enabled on first installation (and kept as the administrator
+# left them on upgrade) but never started here: nothing can run before
+# /etc/conjure is configured, and the units' ConditionPathExists= keep them
+# from starting at boot until then. On upgrade, running units are restarted
+# (conjure-app) or re-applied in place (conjure-network, so the tun devices
+# a running detector host has open are kept).
+set -e
+
+UNITS="conjure-network.service conjure-app.service"
+
+case "$1" in
+configure | abort-upgrade | abort-deconfigure | abort-remove)
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        for unit in $UNITS; do
+            # Undo the mask set by postrm on package removal.
+            deb-systemd-helper unmask "$unit" >/dev/null || true
+            # was-enabled is true for units never seen before, so a first
+            # installation enables them; an administrator's disable is kept.
+            if deb-systemd-helper --quiet was-enabled "$unit"; then
+                deb-systemd-helper enable "$unit" >/dev/null || true
+            else
+                deb-systemd-helper update-state "$unit" >/dev/null || true
+            fi
+        done
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ "$1" = configure ] && [ -n "$2" ]; then
+            if systemctl --quiet is-active conjure-network.service; then
+                systemctl reload conjure-network.service || true
+            fi
+            if [ -x /usr/bin/deb-systemd-invoke ]; then
+                deb-systemd-invoke try-restart conjure-app.service >/dev/null || true
+            else
+                systemctl try-restart conjure-app.service || true
+            fi
+        fi
+    fi
+    ;;
+*) ;;
+esac
+
+exit 0

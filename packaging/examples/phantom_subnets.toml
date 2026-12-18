@@ -1,0 +1,19 @@
+# /etc/conjure/phantom_subnets.toml: phantom subnets by generation.
+#
+# Read from the path in PHANTOM_SUBNET_LOCATION (conjure.conf) by
+# conjure-application and conjure-registration-server. Every station and
+# registration server of a deployment must use the same definitions, and the
+# generations must match the ClientConf given to clients.
+#
+# The subnets below are documentation prefixes (RFC 5737, RFC 3849).
+# Replace them with the subnets routed past your station's tap.
+
+[Networks]
+    [Networks.1]
+        Generation = 1
+        [[Networks.1.WeightedSubnets]]
+            Weight = 9
+            Subnets = ["192.0.2.0/24", "2001:db8:0:1::/64"]
+        [[Networks.1.WeightedSubnets]]
+            Weight = 1
+            Subnets = ["198.51.100.0/24"]

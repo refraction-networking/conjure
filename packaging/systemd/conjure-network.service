@@ -1,0 +1,28 @@
+[Unit]
+Description=Conjure station host network setup (tun devices, policy routing, DNAT)
+Documentation=file:/usr/share/doc/conjure-common/README.md
+# Nothing is configured until the configuration file exists.
+ConditionPathExists=/etc/conjure/conjure.conf
+# Run after firewall loaders that replace the whole ruleset, so that the
+# CJ_PREROUTING/CJ_INPUT chains added here are not wiped. Units that are not
+# installed are ignored.
+After=network.target nftables.service netfilter-persistent.service firewalld.service
+# The detector host (the program that embeds the Conjure detector) attaches
+# to the tun devices created here; its unit must have
+# After=conjure-network.service and Requires=conjure-network.service.
+Before=conjure-app.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/conjure/conjure.conf
+ExecStart=/usr/lib/conjure/conjure-network-setup start
+# Re-applies the configuration in place; tun devices are kept.
+ExecReload=/usr/lib/conjure/conjure-network-setup reload
+# Removes rules and routes; tun devices that a process still has open are
+# left in place.
+ExecStop=/usr/lib/conjure/conjure-network-setup stop
+SyslogIdentifier=conjure-network
+
+[Install]
+WantedBy=multi-user.target

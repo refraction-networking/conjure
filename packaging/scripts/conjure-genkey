@@ -1,0 +1,123 @@
+#!/bin/bash
+#
+# conjure-genkey: create a Conjure station key pair.
+#
+# Wraps libtapdance/genkey (installed as /usr/lib/conjure/genkey), which
+# writes a random curve25519 private key. The files it writes are:
+#
+#   privkey  64 bytes: the 32-byte private key followed by the 32-byte
+#            public key. This is the format CJ_PRIVKEY, privkey_path,
+#            zmq_privkey_path and dns_private_key_path expect.
+#   pubkey   32 bytes: the public key (given to clients in ClientConf).
+#
+# The same key is used for ZMQ CURVE authentication; the Z85 form of the
+# public key printed here is what a registration server lists in
+# station_pubkeys (reg_config.toml).
+
+set -euo pipefail
+
+PROG=conjure-genkey
+GENKEY=${CJ_GENKEY_BIN:-/usr/lib/conjure/genkey}
+
+usage() {
+    cat <<EOF
+Usage: $PROG [--force] [DIR]
+       $PROG --show [DIR]
+
+Create DIR/privkey (mode 0600) and DIR/pubkey (mode 0644). DIR defaults to
+/etc/conjure. Existing key files are not replaced unless --force is given.
+
+  --force   Replace existing key files.
+  --show    Do not create keys; print the public key of DIR/pubkey (or of
+            the last 32 bytes of DIR/privkey) in hex and Z85.
+EOF
+}
+
+die() {
+    printf '%s: error: %s\n' "$PROG" "$*" >&2
+    exit 1
+}
+
+# show_public FILE: print FILE (32 bytes) in hex and Z85.
+show_public() {
+    local file=$1 hex z85
+    hex=$(od -An -v -tx1 "$file" | tr -d ' \n')
+    z85=$(basenc --z85 -w0 "$file") || die "basenc --z85 failed"
+    echo "public key (hex): $hex"
+    echo "public key (Z85): $z85"
+}
+
+force=no
+show=no
+dir=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+    -f | --force)
+        force=yes
+        ;;
+    --show)
+        show=yes
+        ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -*)
+        usage >&2
+        exit 2
+        ;;
+    *)
+        [ -z "$dir" ] || {
+            usage >&2
+            exit 2
+        }
+        dir=$1
+        ;;
+    esac
+    shift
+done
+dir=${dir:-/etc/conjure}
+
+[ -d "$dir" ] || die "$dir is not a directory"
+
+if [ "$show" = yes ]; then
+    if [ -r "$dir/pubkey" ]; then
+        [ "$(stat -c %s "$dir/pubkey")" -eq 32 ] || die "$dir/pubkey is not 32 bytes"
+        show_public "$dir/pubkey"
+    elif [ -r "$dir/privkey" ]; then
+        [ "$(stat -c %s "$dir/privkey")" -eq 64 ] ||
+            die "$dir/privkey is not 64 bytes; cannot derive the public key without $dir/pubkey"
+        tmp=$(mktemp)
+        trap 'rm -f "$tmp"' EXIT
+        tail -c 32 "$dir/privkey" >"$tmp"
+        show_public "$tmp"
+    else
+        die "neither $dir/pubkey nor $dir/privkey is readable"
+    fi
+    exit 0
+fi
+
+[ -x "$GENKEY" ] || die "$GENKEY is missing"
+if [ "$force" = no ]; then
+    if [ -e "$dir/privkey" ] || [ -e "$dir/pubkey" ]; then
+        die "$dir/privkey or $dir/pubkey already exists (use --force to replace)"
+    fi
+fi
+
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# genkey writes ./privkey and ./pubkey in the current directory.
+(cd "$work" && "$GENKEY" >/dev/null) || die "$GENKEY failed"
+
+[ "$(stat -c %s "$work/privkey")" -eq 64 ] || die "generated privkey is not 64 bytes"
+[ "$(stat -c %s "$work/pubkey")" -eq 32 ] || die "generated pubkey is not 32 bytes"
+cmp -s <(tail -c 32 "$work/privkey") "$work/pubkey" ||
+    die "generated privkey does not end with the generated pubkey"
+
+install -m 0600 "$work/privkey" "$dir/privkey"
+install -m 0644 "$work/pubkey" "$dir/pubkey"
+
+echo "wrote $dir/privkey and $dir/pubkey"
+show_public "$dir/pubkey"

@@ -1,0 +1,16 @@
+Package: conjure-common
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Section: net
+Priority: optional
+Homepage: https://github.com/refraction-networking/conjure
+Description: Conjure refraction networking station (common files)
+ Configuration layout (/etc/conjure and /var/lib/conjure), example
+ configuration files and the conjure-genkey station key helper, shared by
+ conjure-application and conjure-registration-server.
+ .
+ These packages do not contain the PF_RING detector. They are meant for
+ hosts where another program embeds the Conjure detector.

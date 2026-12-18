@@ -1,0 +1,15 @@
+#!/bin/sh
+# prerm for conjure-registration-server
+set -e
+
+# Stop on removal only. On upgrade the service keeps running and postinst
+# restarts it with the new files.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    if [ -x /usr/bin/deb-systemd-invoke ]; then
+        deb-systemd-invoke stop conjure-reg.service >/dev/null || true
+    else
+        systemctl stop conjure-reg.service || true
+    fi
+fi
+
+exit 0

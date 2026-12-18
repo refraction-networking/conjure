@@ -1,0 +1,17 @@
+#!/bin/sh
+# prerm for conjure-application
+set -e
+
+# Stop on removal only. On upgrade the services keep running and postinst
+# restarts them with the new files.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    # conjure-app is ordered after conjure-network, so systemd stops the
+    # application before the network setup is torn down.
+    if [ -x /usr/bin/deb-systemd-invoke ]; then
+        deb-systemd-invoke stop conjure-app.service conjure-network.service >/dev/null || true
+    else
+        systemctl stop conjure-app.service conjure-network.service || true
+    fi
+fi
+
+exit 0

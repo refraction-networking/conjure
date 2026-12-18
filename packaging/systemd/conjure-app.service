@@ -1,0 +1,31 @@
+[Unit]
+Description=Conjure station application
+Documentation=file:/usr/share/doc/conjure-common/README.md
+# Nothing starts until the configuration exists. If CJ_STATION_CONFIG points
+# somewhere else, override this condition in a drop-in.
+ConditionPathExists=/etc/conjure/conjure.conf
+ConditionPathExists=/etc/conjure/app_config.toml
+# The application opens tun${OFFSET + CJ_CORECOUNT} for its DTLS transport and
+# relies on the DNAT rules for all transports.
+Requires=conjure-network.service
+After=conjure-network.service
+# The application publishes registrations to the detector over redis on
+# localhost:6379 (address is fixed in pkg/station/lib/detector_channel.go).
+Wants=redis-server.service
+After=redis-server.service network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/conjure/conjure.conf
+WorkingDirectory=/var/lib/conjure
+ExecStart=/usr/bin/conjure-application
+# SIGHUP reloads app_config.toml.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# On stop the process gets SIGTERM, and SIGKILL after 10 seconds.
+TimeoutStopSec=10
+SyslogIdentifier=conjure-app
+
+[Install]
+WantedBy=multi-user.target

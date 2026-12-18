@@ -1,0 +1,34 @@
+#!/bin/sh
+# postrm for conjure-application
+set -e
+
+UNITS="conjure-network.service conjure-app.service"
+
+case "$1" in
+remove)
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+    fi
+    # Mask the units so they cannot start while the package is removed but
+    # not purged; deb-systemd-helper remembers whether they were enabled and
+    # postinst restores that on reinstallation.
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        for unit in $UNITS; do
+            deb-systemd-helper mask "$unit" >/dev/null || true
+        done
+    fi
+    ;;
+purge)
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        for unit in $UNITS; do
+            deb-systemd-helper purge "$unit" >/dev/null || true
+            deb-systemd-helper unmask "$unit" >/dev/null || true
+        done
+    fi
+    # Runtime state of conjure-network-setup.
+    rm -rf /run/conjure
+    ;;
+*) ;;
+esac
+
+exit 0

@@ -1,0 +1,24 @@
+[Unit]
+Description=Conjure registration server
+Documentation=file:/usr/share/doc/conjure-common/README.md
+# Nothing starts until the configuration exists. If CJ_REGISTRAR_CONFIG
+# points somewhere else, override this condition in a drop-in.
+ConditionPathExists=/etc/conjure/conjure.conf
+ConditionPathExists=/etc/conjure/reg_config.toml
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/conjure/conjure.conf
+WorkingDirectory=/var/lib/conjure
+ExecStart=/usr/bin/conjure-registration-server
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# On stop the process gets SIGTERM, and SIGKILL after 10 seconds.
+TimeoutStopSec=10
+SyslogIdentifier=conjure-reg
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+Package: conjure-application
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Section: net
+Priority: optional
+Homepage: https://github.com/refraction-networking/conjure
+Description: Conjure refraction networking station application
+ The Conjure station application: it ingests registrations from the detector
+ and from registration servers over ZMQ, publishes them to the detector over
+ redis, and accepts and proxies transport connections that the detector
+ hands to it through tun devices.
+ .
+ Also contains conjure-network.service, which creates the tun devices and
+ the policy routing and iptables DNAT rules the station needs.
+ .
+ The detector itself is not included. It is provided by a program that
+ embeds it (the detector host).

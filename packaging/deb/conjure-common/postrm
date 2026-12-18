@@ -1,0 +1,19 @@
+#!/bin/sh
+# postrm for conjure-common
+set -e
+
+case "$1" in
+purge)
+    # Purging removes all Conjure configuration and state, including the
+    # files the administrator created there (conjure.conf, TOML files,
+    # private keys, ClientConf).
+    rm -rf /etc/conjure /var/lib/conjure
+    ;;
+remove | upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+*)
+    echo "postrm called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0
