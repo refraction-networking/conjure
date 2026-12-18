@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 use libc::size_t;
+use std::ffi::CString;
 
 //#[cfg(not(test))]
 #[link(name = "tapdance")]
@@ -167,8 +168,14 @@ pub fn c_get_cpu_time() -> (i64, i64, i64, i64) {
 }
 
 pub fn c_open_reporter(fname: String) {
+    // open_reporter reads a NUL-terminated C string; a Rust String is not
+    // NUL-terminated, so pass a CString.
+    let cname = match CString::new(fname) {
+        Ok(c) => c,
+        Err(_) => return, // interior NUL: not a valid path
+    };
     unsafe {
-        open_reporter(fname.as_ptr());
+        open_reporter(cname.as_ptr() as *const u8);
     }
 }
 

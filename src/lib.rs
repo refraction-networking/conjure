@@ -16,12 +16,12 @@ extern crate toml;
 extern crate tuntap; // https://github.com/ewust/tuntap.rs
 extern crate zmq;
 
-use std::mem::transmute;
 use util::precise_time_ns;
 
 use serde::Deserialize;
-use std::env;
-use std::fs;
+use std::fs::OpenOptions;
+use std::io;
+use std::panic;
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -34,13 +34,16 @@ pub mod logging;
 
 pub mod c_api;
 pub mod elligator;
+pub mod embed;
 pub mod flow_tracker;
 pub mod process_packet;
 pub mod sessions;
 pub mod signalling;
 pub mod util;
 
+use embed::{DetectorConfig, EmbedError};
 use flow_tracker::{Flow, FlowTracker};
+use logging::Reporter;
 
 // Global program state for one instance of a TapDance station process.
 pub struct PerCoreGlobal {
@@ -68,6 +71,9 @@ pub struct PerCoreGlobal {
     // If we're reading from a GRE tap, we can provide an optional offset that we read
     // into the packet (skipping the GRE header).
     gre_offset: usize,
+
+    // Where report lines ("stats ...") go.
+    reporter: Reporter,
 }
 
 // Tracking of some pretty straightforward quantities
@@ -103,59 +109,112 @@ struct StationConfig {
     detector_filter_list: Vec<String>,
 }
 
-const STATION_CONF_PATH: &str = "CJ_STATION_CONFIG";
+pub(crate) const STATION_CONF_PATH: &str = "CJ_STATION_CONFIG";
+
+// How the session tracker's redis ingest thread is started.
+pub(crate) enum SessionStart {
+    // As the C detector always has: fire and forget; a redis failure panics
+    // the ingest thread only.
+    Legacy,
+    // Wait for the thread to connect and subscribe; a failure is an error.
+    Checked,
+}
+
+// Creates and brings up tun{lcore}.
+fn open_tun(lcore: i32) -> Result<TunTap, EmbedError> {
+    let name = format!("tun{lcore}");
+    // TunTap::new panics on names that don't fit IFNAMSIZ (16, with the NUL).
+    if name.len() > 15 {
+        return Err(EmbedError::InvalidArgument(format!(
+            "tun interface name {name} is too long"
+        )));
+    }
+    // TunTap::new unwraps its open of /dev/net/tun. Open it here first so a
+    // missing device or permission is an error rather than a panic.
+    if let Err(e) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")
+    {
+        return Err(EmbedError::Tun { name, source: e });
+    }
+    let tun = match panic::catch_unwind(|| TunTap::new(IFF_TUN, &name)) {
+        Ok(Ok(tun)) => tun,
+        Ok(Err(e)) => return Err(EmbedError::Tun { name, source: e }),
+        Err(_) => {
+            return Err(EmbedError::Tun {
+                name,
+                source: io::Error::new(io::ErrorKind::Other, "TunTap::new panicked"),
+            })
+        }
+    };
+    if let Err(e) = tun.set_up() {
+        return Err(EmbedError::Tun { name, source: e });
+    }
+    Ok(tun)
+}
 
 impl PerCoreGlobal {
-    fn new(priv_keys: Vec<[u8; 32]>, the_lcore: i32, workers_socket_addr: &str) -> PerCoreGlobal {
-        let tun = TunTap::new(IFF_TUN, &format!("tun{the_lcore}")).unwrap();
-        tun.set_up().unwrap();
+    // Sets the process-wide Flow::set_log_client from cfg.log_client_ip.
+    fn new(
+        the_lcore: i32,
+        cfg: &DetectorConfig,
+        reporter: Reporter,
+        sessions: SessionStart,
+    ) -> Result<PerCoreGlobal, EmbedError> {
+        embed::check_zmq_endpoint(&cfg.zmq_worker_addr)?;
+        let tun = open_tun(the_lcore)?;
 
         // Setup ZMQ
         let zmq_ctx = zmq::Context::new();
-        let zmq_sock = zmq_ctx.socket(zmq::PUB).unwrap();
+        let zmq_sock = zmq_ctx.socket(zmq::PUB).map_err(|e| EmbedError::Zmq {
+            op: "create PUB socket",
+            addr: cfg.zmq_worker_addr.clone(),
+            source: e,
+        })?;
         zmq_sock
-            .connect(workers_socket_addr)
-            .expect("failed connecting to ZMQ");
+            .connect(&cfg.zmq_worker_addr)
+            .map_err(|e| EmbedError::Zmq {
+                op: "connect PUB socket",
+                addr: cfg.zmq_worker_addr.clone(),
+                source: e,
+            })?;
 
-        // Parse toml station config to get filter list
-        let conf_path = env::var(STATION_CONF_PATH).unwrap();
-        let contents = fs::read_to_string(conf_path)
-            .expect("Something went wrong reading the station config file ({conf_path})");
-        let value: StationConfig =
-            toml::from_str(&contents).expect("Failed to parse toml station config");
+        // All detectors read the same configuration, so they all set this the
+        // same way. It is process-wide (an atomic).
+        Flow::set_log_client(cfg.log_client_ip);
 
-        // Also all threads read the same environment variable so they will all
-        // set it the same, race condition for setting client ip logging doesn't
-        // affect the outcome. LOG_CLIENT_IP set in conjure.conf
-        let client_ip_logging_str = env::var("LOG_CLIENT_IP").unwrap();
-        match client_ip_logging_str.as_ref() {
-            "true" => Flow::set_log_client(true),
-            "false" => Flow::set_log_client(false),
-            &_ => Flow::set_log_client(false), // default disable
+        debug!("gre_offset: {}", cfg.gre_offset);
+
+        let flow_tracker = match sessions {
+            SessionStart::Legacy => FlowTracker::new(),
+            SessionStart::Checked => FlowTracker::try_new(the_lcore).map_err(EmbedError::Redis)?,
         };
 
-        let gre_offset = match env::var("PARSE_GRE_OFFSET") {
-            Ok(val) => val.parse::<usize>().unwrap(),
-            Err(env::VarError::NotPresent) => 0,
-            Err(_) => {
-                println!("Error, can't parse PARSE_GRE_OFFSET");
-                0
-            }
-        };
-
-        debug!("gre_offset: {}", gre_offset);
-
-        PerCoreGlobal {
-            priv_keys,
+        Ok(PerCoreGlobal {
+            priv_keys: cfg.keys.clone(),
             lcore: the_lcore,
             // sessions: HashMap::new(),
-            flow_tracker: FlowTracker::new(),
+            flow_tracker,
             tun,
             stats: PerCoreStats::new(),
             zmq_sock,
-            filter_list: value.detector_filter_list,
-            gre_offset,
-        }
+            filter_list: cfg.filter_list.clone(),
+            gre_offset: cfg.gre_offset,
+            reporter,
+        })
+    }
+
+    pub(crate) fn periodic_report(&mut self) {
+        let tracked = self.flow_tracker.count_tracked_flows();
+        let phantoms = self.flow_tracker.count_phantom_flows();
+        self.stats
+            .periodic_status_report(&mut self.reporter, tracked, phantoms);
+    }
+
+    /// Drops tracked flows and phantom sessions that have timed out.
+    pub(crate) fn periodic_cleanup(&mut self) {
+        self.flow_tracker.drop_all_stale_flows();
     }
 }
 
@@ -181,7 +240,12 @@ impl PerCoreStats {
             in_tree_this_period: 0,
         }
     }
-    fn periodic_status_report(&mut self, tracked: usize, dark_decoys: usize) {
+    fn periodic_status_report(
+        &mut self,
+        reporter: &mut Reporter,
+        tracked: usize,
+        dark_decoys: usize,
+    ) {
         let cur_measure_time = precise_time_ns();
         let (user_secs, user_usecs, sys_secs, sys_usecs) = c_api::c_get_cpu_time();
         let user_microsecs: i64 = user_usecs + 1000000 * user_secs;
@@ -210,7 +274,7 @@ impl PerCoreStats {
                 0,
                 0);
         */
-        report!(
+        reporter.report(&format!(
             "stats {} pkts ({} v4, {} v6) dark decoy flows {} tracked flows {} tags checked {}",
             self.packets_this_period,
             self.ipv4_packets_this_period,
@@ -218,7 +282,7 @@ impl PerCoreStats {
             dark_decoys,
             tracked,
             self.elligator_this_period
-        );
+        ));
 
         self.elligator_this_period = 0;
         self.packets_this_period = 0;
@@ -247,10 +311,7 @@ impl PerCoreStats {
 pub unsafe extern "C" fn rust_periodic_report(ptr: *mut PerCoreGlobal) {
     #[allow(unused_mut)]
     let mut global = &mut *ptr;
-    global.stats.periodic_status_report(
-        global.flow_tracker.count_tracked_flows(),
-        global.flow_tracker.count_phantom_flows(),
-    );
+    global.periodic_report();
 }
 
 #[repr(C)]
@@ -286,12 +347,15 @@ pub unsafe extern "C" fn rust_detect_init(
 
     let addr: &CStr = CStr::from_ptr(workers_socket_addr);
 
-    let global = PerCoreGlobal::new(keys, lcore_id, addr.to_str().unwrap());
+    let cfg = DetectorConfig::from_env_legacy(keys, addr.to_str().unwrap().to_string())
+        .expect("failed to read detector configuration");
+    let global = PerCoreGlobal::new(lcore_id, &cfg, Reporter::CGlobal, SessionStart::Legacy)
+        .expect("failed to initialize detector");
 
     debug!("Initialized rust core {}", global.lcore);
 
     RustGlobalsStruct {
-        global: transmute::<std::boxed::Box<PerCoreGlobal>, *mut PerCoreGlobal>(Box::new(global)),
+        global: Box::into_raw(Box::new(global)),
     }
     //fail_map: unsafe { transmute(Box::new(fail_map)) },
     //cli_conf: unsafe { transmute(Box::new(cli_conf)) } }
@@ -311,7 +375,7 @@ pub extern "C" fn rust_event_loop_tick(_ptr: *mut PerCoreGlobal) {}
 pub unsafe extern "C" fn rust_periodic_cleanup(ptr: *mut PerCoreGlobal) {
     #[allow(unused_mut)]
     let mut global = &mut *ptr;
-    global.flow_tracker.drop_all_stale_flows();
+    global.periodic_cleanup();
 
     /*
     // Any session that hangs around for 30 seconds with a None cli stream

@@ -44,7 +44,9 @@ fn get_ip_packet<'p>(eth_pkt: &'p EthernetPacket) -> Option<IpPacket<'p>> {
 
     match eth_pkt.get_ethertype() {
         EtherTypes::Vlan => {
-            if payload[2] == 0x08 && payload[3] == 0x00 {
+            if payload.len() < 4 {
+                None // truncated VLAN tag
+            } else if payload[2] == 0x08 && payload[3] == 0x00 {
                 //let vlan_id: u16 = (payload[0] as u16)*256
                 //                 + (payload[1] as u16);
                 parse_v4(&payload[4..])
@@ -65,7 +67,9 @@ fn get_ip_packet<'p>(eth_pkt: &'p EthernetPacket) -> Option<IpPacket<'p>> {
 /// about it; it might not even be TLS. It might not even be TCP!
 ///
 /// # Safety
-/// this function is sae to use when: todo!()
+/// `ptr` must come from rust_detect_init and not be used concurrently, and
+/// `raw_ethframe` must point to `frame_len` readable bytes that stay valid for
+/// the duration of the call. The frame is only read, never written.
 #[no_mangle]
 pub unsafe extern "C" fn rust_process_packet(
     ptr: *mut PerCoreGlobal,
@@ -75,48 +79,11 @@ pub unsafe extern "C" fn rust_process_packet(
     #[allow(unused_mut)]
     let mut global = &mut *ptr;
 
-    let mut rust_view_len = frame_len;
-    let rust_view = slice::from_raw_parts_mut(raw_ethframe as *mut u8, frame_len);
-
-    // If this is a GRE, we want to ignore the GRE overhead in our packets
-    rust_view_len -= global.gre_offset;
-
-    global.stats.packets_this_period += 1;
-    global.stats.bytes_this_period += rust_view_len as u64;
-
-    let eth_pkt = match EthernetPacket::new(&rust_view[global.gre_offset..]) {
-        Some(pkt) => pkt,
-        None => return,
-    };
-
-    let ip_pkt = match get_ip_packet(&eth_pkt) {
-        Some(pkt) => pkt,
-        None => return, // Ignore packet types other than IPv4 and IPv6
-    };
-
-    match ip_pkt.ethertype() {
-        EtherTypes::Ipv4 => global.stats.ipv4_packets_this_period += 1,
-        EtherTypes::Ipv6 => global.stats.ipv6_packets_this_period += 1,
-        _ => {}
-    };
-
-    match ip_pkt.next_layer() {
-        IpNextHeaderProtocols::Tcp => {
-            let tcp_pkt = match ip_pkt.tcp() {
-                Some(pkt) => pkt,
-                None => return,
-            };
-            global.handle_tcp_pkt(tcp_pkt, &ip_pkt, frame_len);
-        }
-        IpNextHeaderProtocols::Udp => {
-            let udp_pkt = match ip_pkt.udp() {
-                Some(pkt) => pkt,
-                None => return,
-            };
-            global.handle_udp_pkt(udp_pkt, &ip_pkt, frame_len);
-        }
-        _ => {} // ignore any protocols other than UDP and TCP
+    if raw_ethframe.is_null() {
+        return;
     }
+    let rust_view = slice::from_raw_parts(raw_ethframe as *const u8, frame_len);
+    global.process_frame(rust_view);
 }
 
 fn is_tls_app_pkt(tcp_pkt: &TcpPacket) -> bool {
@@ -125,6 +92,56 @@ fn is_tls_app_pkt(tcp_pkt: &TcpPacket) -> bool {
 }
 
 impl PerCoreGlobal {
+    /// Inspects one Ethernet frame (including the gre_offset bytes that
+    /// precede the Ethernet header, if any). Never writes to the frame.
+    pub(crate) fn process_frame(&mut self, frame: &[u8]) {
+        let frame_len = frame.len();
+
+        // If this is a GRE, we want to ignore the GRE overhead in our packets
+        let eth_frame = match frame.get(self.gre_offset..) {
+            Some(f) => f,
+            None => return, // shorter than the GRE offset
+        };
+        let rust_view_len = eth_frame.len();
+
+        self.stats.packets_this_period += 1;
+        self.stats.bytes_this_period += rust_view_len as u64;
+
+        let eth_pkt = match EthernetPacket::new(eth_frame) {
+            Some(pkt) => pkt,
+            None => return,
+        };
+
+        let ip_pkt = match get_ip_packet(&eth_pkt) {
+            Some(pkt) => pkt,
+            None => return, // Ignore packet types other than IPv4 and IPv6
+        };
+
+        match ip_pkt.ethertype() {
+            EtherTypes::Ipv4 => self.stats.ipv4_packets_this_period += 1,
+            EtherTypes::Ipv6 => self.stats.ipv6_packets_this_period += 1,
+            _ => {}
+        };
+
+        match ip_pkt.next_layer() {
+            IpNextHeaderProtocols::Tcp => {
+                let tcp_pkt = match ip_pkt.tcp() {
+                    Some(pkt) => pkt,
+                    None => return,
+                };
+                self.handle_tcp_pkt(tcp_pkt, &ip_pkt, frame_len);
+            }
+            IpNextHeaderProtocols::Udp => {
+                let udp_pkt = match ip_pkt.udp() {
+                    Some(pkt) => pkt,
+                    None => return,
+                };
+                self.handle_udp_pkt(udp_pkt, &ip_pkt, frame_len);
+            }
+            _ => {} // ignore any protocols other than UDP and TCP
+        }
+    }
+
     // // frame_len is supposed to be the length of the whole Ethernet frame. We're
     // // only passing it here for plumbing reasons, and just for stat reporting.
     fn handle_tcp_pkt(&mut self, tcp_pkt: TcpPacket, ip_pkt: &IpPacket, frame_len: usize) {

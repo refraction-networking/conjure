@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pnet::packet::ip::{IpNextHeaderProtocol, IpNextHeaderProtocols};
 use pnet::packet::tcp::TcpPacket;
@@ -19,20 +20,19 @@ pub struct Flow {
     pub proto: IpNextHeaderProtocol,
 }
 
-// flow log client should only ever be set at initialization so this should
-// never result in a race condition. Also all threads read the same
-// environment variable so they will all set it the same.
-pub static mut FLOW_CLIENT_LOG: bool = false;
+// Whether flows are displayed with their client address. Process-wide: it is
+// set when a detector is created (from LOG_CLIENT_IP / DetectorConfig) and read
+// whenever a flow is formatted, possibly from several detector threads and
+// their redis ingest threads at once, so it is an atomic.
+pub static FLOW_CLIENT_LOG: AtomicBool = AtomicBool::new(false);
 impl fmt::Display for Flow {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let socket_src = SocketAddr::new(self.src_ip, self.src_port);
         let socket_dst = SocketAddr::new(self.dst_ip, self.dst_port);
 
-        unsafe {
-            match FLOW_CLIENT_LOG {
-                true => write!(f, "{socket_src} -> {socket_dst}"),
-                false => write!(f, "_ -> {socket_dst}"),
-            }
+        match Flow::log_client() {
+            true => write!(f, "{socket_src} -> {socket_dst}"),
+            false => write!(f, "_ -> {socket_dst}"),
         }
     }
 }
@@ -123,10 +123,14 @@ impl Flow {
         (src_bytes, dst_bytes)
     }
 
+    /// Sets, for the whole process, whether flows are displayed with their
+    /// client address.
     pub fn set_log_client(log: bool) {
-        unsafe {
-            FLOW_CLIENT_LOG = log;
-        }
+        FLOW_CLIENT_LOG.store(log, Ordering::Relaxed);
+    }
+
+    pub fn log_client() -> bool {
+        FLOW_CLIENT_LOG.load(Ordering::Relaxed)
     }
 }
 
@@ -144,11 +148,9 @@ impl fmt::Display for FlowNoSrcPort {
         let socket_src = SocketAddr::new(self.src_ip, 0);
         let socket_dst = SocketAddr::new(self.dst_ip, self.dst_port);
 
-        unsafe {
-            match FLOW_CLIENT_LOG {
-                true => write!(f, "{socket_src} -> {socket_dst}"),
-                false => write!(f, "_ -> {socket_dst}"),
-            }
+        match Flow::log_client() {
+            true => write!(f, "{socket_src} -> {socket_dst}"),
+            false => write!(f, "_ -> {socket_dst}"),
         }
     }
 }
@@ -268,6 +270,20 @@ impl FlowTracker {
         // launch thread to ingest from redis
         ret.phantom_flows.spawn_update_thread();
         ret
+    }
+
+    /// Like new(), but returns an error instead of panicking (in the ingest
+    /// thread) when redis cannot be reached or subscribed to at startup. The
+    /// ingest thread is labelled with `core` in a shared logger.
+    pub fn try_new(core: i32) -> Result<FlowTracker, String> {
+        let ret = FlowTracker {
+            tracked_flows: HashSet::new(),
+            phantom_flows: SessionTracker::new(),
+            stale_drops_tracked: VecDeque::with_capacity(16384),
+        };
+
+        ret.phantom_flows.try_spawn_update_thread(core)?;
+        Ok(ret)
     }
     pub fn begin_tracking_flow(&mut self, flow: &Flow) {
         // Always push back, even if the entry was already there. Doesn't hurt

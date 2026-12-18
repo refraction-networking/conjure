@@ -42,7 +42,8 @@ use std::collections::HashMap;
 use std::convert::From;
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::thread;
 use std::time;
 
@@ -50,7 +51,8 @@ use pnet::packet::ip::{IpNextHeaderProtocol, IpNextHeaderProtocols};
 use redis;
 use util::precise_time_ns;
 
-use flow_tracker::FLOW_CLIENT_LOG;
+use flow_tracker::Flow;
+use logging;
 use protobuf::Message;
 use signalling::{IPProto, StationOperations, StationToDetector};
 
@@ -196,24 +198,22 @@ impl From<&StationToDetector> for SessionResult {
 // TODO - make accessible
 impl fmt::Display for SessionDetails {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        unsafe {
-            match FLOW_CLIENT_LOG {
-                true => write!(
-                    f,
-                    "{}:{} -> {}:{} {} ({}ns)",
-                    self.client_ip,
-                    self.src_port,
-                    self.phantom_ip,
-                    self.dst_port,
-                    self.proto,
-                    self.timeout
-                ),
-                false => write!(
-                    f,
-                    "_:{} -> {}:{} {} ({}ns)",
-                    self.src_port, self.phantom_ip, self.dst_port, self.proto, self.timeout
-                ),
-            }
+        match Flow::log_client() {
+            true => write!(
+                f,
+                "{}:{} -> {}:{} {} ({}ns)",
+                self.client_ip,
+                self.src_port,
+                self.phantom_ip,
+                self.dst_port,
+                self.proto,
+                self.timeout
+            ),
+            false => write!(
+                f,
+                "_:{} -> {}:{} {} ({}ns)",
+                self.src_port, self.phantom_ip, self.dst_port, self.proto, self.timeout
+            ),
         }
     }
 }
@@ -261,20 +261,64 @@ impl SessionTracker {
         thread::spawn(move || ingest_from_pubsub(write_map));
     }
 
+    /// Spawns the redis ingest thread like spawn_update_thread, but waits
+    /// until it has connected and subscribed, and returns an error (instead of
+    /// panicking in the thread) if either fails or the thread can't be
+    /// spawned. Once running, the thread behaves as spawn_update_thread's:
+    /// read errors are logged and retried for the life of the process.
+    pub fn try_spawn_update_thread(&self, core: i32) -> Result<(), String> {
+        let write_map = Arc::clone(&self.tracked_sessions);
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        thread::Builder::new()
+            .name(format!("cj-redis-{core}"))
+            .spawn(move || {
+                logging::set_thread_core(core);
+                let mut con = match try_get_redis_conn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("can't connect to redis: {e}")));
+                        return;
+                    }
+                };
+                let mut pubsub = con.as_pubsub();
+                if let Err(e) = subscribe_with_timeout(&mut pubsub) {
+                    let _ = tx.send(Err(format!("can't subscribe to redis: {e}")));
+                    return;
+                }
+                let _ = tx.send(Ok(()));
+                drop(tx);
+                ingest_loop(&mut pubsub, write_map)
+            })
+            .map_err(|e| format!("failed to spawn redis ingest thread: {e}"))?;
+
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(String::from(
+                "redis ingest thread exited before it connected",
+            )),
+        }
+    }
+
     pub fn is_tracked_session<T: Taggable>(&self, flow: &T) -> bool {
         let key = flow.tag();
         self.session_exists(&key)
     }
 
     pub fn len(&self) -> usize {
-        let map = self.tracked_sessions.read().expect("RwLock Broken");
+        let map = self
+            .tracked_sessions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let res = map.len();
         drop(map);
         res
     }
 
     pub fn is_empty(&self) -> bool {
-        let map = self.tracked_sessions.read().expect("RwLock Broken");
+        let map = self
+            .tracked_sessions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let res = map.is_empty();
         drop(map);
         res
@@ -283,7 +327,10 @@ impl SessionTracker {
     pub fn drop_stale_sessions(&mut self) -> usize {
         let right_now = precise_time_ns();
 
-        let mut map = self.tracked_sessions.write().expect("RwLock Broken");
+        let mut map = self
+            .tracked_sessions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let num_sessions_before = map.len();
         // Dark Decoys Map is not sorted by timeout, so need to check all
         map.retain(|_, v| (*v > right_now));
@@ -305,7 +352,10 @@ impl SessionTracker {
 
     fn try_update_session_timeout(&mut self, key: &str, extra_time: u128) {
         // Get writable map
-        let mut mmap = self.tracked_sessions.write().expect("RwLock broken");
+        let mut mmap = self
+            .tracked_sessions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
 
         // Set timeout
         let expire_time = precise_time_ns() + extra_time;
@@ -328,7 +378,10 @@ impl SessionTracker {
         }
 
         // Get writable map
-        let mut mmap = self.tracked_sessions.write().expect("RwLock broken");
+        let mut mmap = self
+            .tracked_sessions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
 
         // Set timeout
         let expire_time = precise_time_ns() + session.timeout;
@@ -348,14 +401,20 @@ impl SessionTracker {
         if !self.session_exists(key) {
             return;
         }
-        let mut mmap = self.tracked_sessions.write().expect("RwLock broken");
+        let mut mmap = self
+            .tracked_sessions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         mmap.remove(key);
         // mmap.retain(|_, v| ( v.client_ip != session.client_ip || v.phantom_ip != session.phantom_ip));
     }
 
     // lookup session by identifier
     fn session_exists(&self, id: &str) -> bool {
-        let rmap = self.tracked_sessions.read().expect("RwLock broken");
+        let rmap = self
+            .tracked_sessions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let res = rmap.contains_key(id);
         drop(rmap);
         res
@@ -370,6 +429,22 @@ fn ingest_from_pubsub(map: Arc<RwLock<HashMap<String, u128>>>) {
         .subscribe("dark_decoy_map")
         .expect("Can't subscribe to Redis");
 
+    ingest_loop(&mut pubsub, map)
+}
+
+// Bound on how long startup may wait for redis to accept the connection and
+// acknowledge the subscription (try_spawn_update_thread only).
+const REDIS_STARTUP_TIMEOUT: time::Duration = time::Duration::from_secs(5);
+
+fn subscribe_with_timeout(pubsub: &mut redis::PubSub) -> redis::RedisResult<()> {
+    pubsub.set_read_timeout(Some(REDIS_STARTUP_TIMEOUT))?;
+    pubsub.subscribe("dark_decoy_map")?;
+    pubsub.set_read_timeout(None)
+}
+
+// Never returns: runs for the lifetime of the process. Errors are logged (once
+// per run of consecutive failures) and retried.
+fn ingest_loop(pubsub: &mut redis::PubSub, map: Arc<RwLock<HashMap<String, u128>>>) {
     let mut log_fail = true;
     let log_fail_fn = |m: &str, b: &mut bool| {
         if *b {
@@ -437,7 +512,7 @@ fn pubsub_add_or_update_session(map: &Arc<RwLock<HashMap<String, u128>>>, sd: Se
     // is this already in the map?
     let key = sd.tag();
     // Get writable map
-    let mut mmap = map.write().expect("RwLock broken");
+    let mut mmap = map.write().unwrap_or_else(PoisonError::into_inner);
     let exists = mmap.contains_key(&key);
 
     if exists {
@@ -472,13 +547,18 @@ fn pubsub_add_or_update_session(map: &Arc<RwLock<HashMap<String, u128>>>, sd: Se
 
 fn pubsub_clear(map: &Arc<RwLock<HashMap<String, u128>>>) {
     // Get writable map
-    let mut mmap = map.write().expect("RwLock broken");
+    let mut mmap = map.write().unwrap_or_else(PoisonError::into_inner);
     mmap.clear()
 }
 
 fn get_redis_conn() -> redis::Connection {
     let client = redis::Client::open("redis://127.0.0.1/").expect("Can't open Redis");
     client.get_connection().expect("Can't get Redis connection")
+}
+
+fn try_get_redis_conn() -> redis::RedisResult<redis::Connection> {
+    let client = redis::Client::open("redis://127.0.0.1/")?;
+    client.get_connection_with_timeout(REDIS_STARTUP_TIMEOUT)
 }
 
 #[cfg(test)]

@@ -268,10 +268,12 @@ impl FSP {
 }
 
 pub fn precise_time_ns() -> u128 {
-    let duration_since_epoch = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap();
-    duration_since_epoch.as_nanos()
+    // A clock set before 1970 reads as 0 instead of panicking: this runs on
+    // the packet path.
+    match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos(),
+        Err(_) => 0,
+    }
 }
 
 #[cfg(test)]

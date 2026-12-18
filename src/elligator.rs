@@ -141,7 +141,8 @@ pub fn extract_payloads(
             ));
             return Err(err);
         }
-        let vsp_stego_size = vsp_size / 3 * 4;
+        // In usize: vsp_size / 3 * 4 overflows u16 for vsp_size > 49151.
+        let vsp_stego_size = vsp_size as usize / 3 * 4;
         let mut encrypted_variable_size_payload = vec![0; vsp_size as usize];
         if (tls_payload.len() as i64) - (92_i64) - (vsp_stego_size as i64) < 0 {
             let err: Box<dyn Error> = From::from(format!(
@@ -151,7 +152,7 @@ pub fn extract_payloads(
             ));
             return Err(err);
         }
-        in_offset = tls_payload.len() - 92 - vsp_stego_size as usize;
+        in_offset = tls_payload.len() - 92 - vsp_stego_size;
         out_offset = 0;
         while in_offset < (tls_payload.len() - 3) && out_offset < (vsp_size - 2) as usize {
             extract_stego_bytes(
