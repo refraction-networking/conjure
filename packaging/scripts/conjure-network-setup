@@ -21,6 +21,11 @@ PROG=conjure-network-setup
 CONF_FILE=${CJ_CONF:-/etc/conjure/conjure.conf}
 STATE_DIR=${CJ_RUN_DIR:-/run/conjure}
 STATE_FILE=$STATE_DIR/network.state
+# systemd-udevd applies sysctl.d to every network device it sees appear
+# (99-systemd.rules), and the distribution default there is
+# net.ipv4.conf.*.rp_filter = 2: without an entry of its own, a tun device
+# is put back to 2 a moment after this script sets it to 0.
+SYSCTL_FILE=${CJ_SYSCTL_FILE:-/run/sysctl.d/90-conjure-tun.conf}
 
 # Port the application listens on for transport connections
 # (cmd/application/conns.go, pkg/transports/connecting/dtls/dtls.go).
@@ -209,6 +214,23 @@ ensure_tun() {
     fi
 }
 
+# write_sysctl_file: rp_filter = 0 for each tun device, by name, where
+# systemd-udevd reads it when the device appears.
+write_sysctl_file() {
+    local dir tmp name
+    dir=$(dirname "$SYSCTL_FILE")
+    mkdir -p "$dir" || die "cannot create $dir"
+    tmp=$(mktemp "$dir/.conjure-tun.XXXXXX") || die "cannot write in $dir"
+    {
+        echo "# Written by conjure-network-setup start; removed by stop."
+        for name in "${CFG_TUNS[@]}"; do
+            echo "net.ipv4.conf.$name.rp_filter = 0"
+        done
+    } >"$tmp"
+    chmod 0644 "$tmp"
+    mv "$tmp" "$SYSCTL_FILE"
+}
+
 # delete_rules_for NAME TABLE: remove every "iif NAME lookup TABLE" rule.
 delete_rules_for() {
     local name=$1 table=$2
@@ -305,6 +327,8 @@ cmd_start() {
         ensure_chain ip6tables filter "$FILTER_CHAIN" INPUT
     fi
 
+    write_sysctl_file
+
     for name in "${CFG_TUNS[@]}"; do
         # These two need the device to exist: the per-device sysctl only
         # exists while the device does.
@@ -400,7 +424,7 @@ cmd_stop() {
             warn "cannot restore net.ipv4.conf.all.rp_filter"
     fi
 
-    rm -f "$STATE_FILE"
+    rm -f "$STATE_FILE" "$SYSCTL_FILE"
     log "removed configuration for ${tuns:-no devices}"
 }
 
